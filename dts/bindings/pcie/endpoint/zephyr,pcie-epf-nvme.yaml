@@ -32,11 +32,32 @@ properties:
 
   disk-names:
     type: string-array
-    required: true
     description: |
       disk_access names; entry n is namespace n + 1. A disk that is not
       there is an inactive namespace and is looked for again on the next
-      identify.
+      identify. Optional with kv-disk.
+
+  kv-disk:
+    type: string
+    description: |
+      disk_access name of the disk holding the key value store
+      (CONFIG_PCIE_EPF_NVME_KV): two Key Value command set namespaces
+      follow the disk ones, the first keeps values as given, the second
+      keeps fp16 values as int6. Keep the disk out of disk-names, the host
+      would see the partition as blocks.
+
+  kv-partition:
+    type: int
+    default: 2
+    description: |
+      GPT partition (1-based) of kv-disk used as the log, the basic data
+      partition of "fwupdate gpt create" by default.
+
+  kv-memory-region:
+    type: phandle
+    description: |
+      RAM for the key index and the value cache, mapped write-back. Without
+      it a static arena of CONFIG_PCIE_EPF_NVME_KV_CACHE_KB.
 
   serial-number:
     type: string

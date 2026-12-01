@@ -1,0 +1,14 @@
+name: espressobin-nvme-kv
+description: |
+  NVMe Key Value namespaces on the ESPRESSObin NVMe drive: the store on
+  GPT partition 2 of the SATA port disk ("fwupdate gpt create"), index
+  and write-back cache in 128 MiB of DDR. The port disk is no block
+  namespace any more, the port multiplier ports stay. Give it after
+  espressobin-nvme-target:
+  -S espressobin-pcie-ep -S espressobin-sata -S espressobin-nvme-target
+  -S espressobin-nvme-kv
+boards:
+  /espressobin(\/.*)?/:
+    append:
+      EXTRA_DTC_OVERLAY_FILE: espressobin-nvme-kv.overlay
+      EXTRA_CONF_FILE: espressobin-nvme-kv.conf
