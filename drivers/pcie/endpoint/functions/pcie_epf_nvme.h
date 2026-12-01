@@ -37,6 +37,7 @@
 #define NVME_CAP_CQR       BIT64(16)
 #define NVME_CAP_TO(x)     (((uint64_t)(x) & 0xffU) << 24)
 #define NVME_CAP_CSS_NVM   BIT64(37)
+#define NVME_CAP_CSS_IOCS  BIT64(43)
 #define NVME_CAP_MPSMIN(x) (((uint64_t)(x) & 0xfU) << 48)
 #define NVME_CAP_MPSMAX(x) (((uint64_t)(x) & 0xfU) << 52)
 
@@ -45,6 +46,8 @@
 /* CC */
 #define NVME_CC_EN          BIT(0)
 #define NVME_CC_CSS(cc)     (((cc) >> 4) & 0x7U)
+#define NVME_CC_CSS_NVM     0U
+#define NVME_CC_CSS_IOCS    6U
 #define NVME_CC_MPS(cc)     (((cc) >> 7) & 0xfU)
 #define NVME_CC_AMS(cc)     (((cc) >> 11) & 0x7U)
 #define NVME_CC_SHN(cc)     (((cc) >> 14) & 0x3U)
@@ -114,6 +117,13 @@ BUILD_ASSERT(sizeof(struct nvme_cqe) == 16);
 #define NVME_SC_PRP_INVALID_OFFSET NVME_STATUS(NVME_SCT_GENERIC, 0x13)
 #define NVME_SC_LBA_RANGE          NVME_STATUS(NVME_SCT_GENERIC, 0x80)
 #define NVME_SC_NS_NOT_READY       NVME_STATUS(NVME_SCT_GENERIC, 0x82)
+/* Key Value command set */
+#define NVME_SC_KV_CAPACITY        NVME_STATUS(NVME_SCT_GENERIC, 0x81)
+#define NVME_SC_KV_VALUE_SIZE      NVME_STATUS(NVME_SCT_GENERIC, 0x85)
+#define NVME_SC_KV_KEY_SIZE        NVME_STATUS(NVME_SCT_GENERIC, 0x86)
+#define NVME_SC_KV_NO_KEY          NVME_STATUS(NVME_SCT_GENERIC, 0x87)
+#define NVME_SC_KV_UNRECOVERED     NVME_STATUS(NVME_SCT_GENERIC, 0x88)
+#define NVME_SC_KV_KEY_EXISTS      NVME_STATUS(NVME_SCT_GENERIC, 0x89)
 
 #define NVME_SC_CQ_INVALID         NVME_STATUS(NVME_SCT_CMD, 0x00)
 #define NVME_SC_QID_INVALID        NVME_STATUS(NVME_SCT_CMD, 0x01)
@@ -125,6 +135,7 @@ BUILD_ASSERT(sizeof(struct nvme_cqe) == 16);
 #define NVME_SC_QUEUE_DELETION     NVME_STATUS(NVME_SCT_CMD, 0x0c)
 #define NVME_SC_FEAT_NOT_SAVEABLE  NVME_STATUS(NVME_SCT_CMD, 0x0d)
 #define NVME_SC_FEAT_NOT_CHANGEABLE NVME_STATUS(NVME_SCT_CMD, 0x0e)
+#define NVME_SC_IOCS_COMBINATION   NVME_STATUS(NVME_SCT_CMD, 0x2b)
 
 #define NVME_SC_WRITE_FAULT        NVME_STATUS(NVME_SCT_MEDIA, 0x80)
 #define NVME_SC_READ_ERROR         NVME_STATUS(NVME_SCT_MEDIA, 0x81)
@@ -149,6 +160,17 @@ BUILD_ASSERT(sizeof(struct nvme_cqe) == 16);
 #define NVME_CMD_WRITE_ZEROES 0x08
 #define NVME_CMD_DSM          0x09
 
+/* Key Value command set */
+#define NVME_KV_STORE    0x01
+#define NVME_KV_RETRIEVE 0x02
+#define NVME_KV_LIST     0x06
+#define NVME_KV_DELETE   0x10
+#define NVME_KV_EXIST    0x14
+
+/* Store options, CDW11[15:8] */
+#define NVME_KV_STORE_MUST_EXIST     BIT(8)
+#define NVME_KV_STORE_MUST_NOT_EXIST BIT(9)
+
 /* Identify CNS */
 #define NVME_CNS_NS             0x00
 #define NVME_CNS_CTRL           0x01
@@ -156,8 +178,12 @@ BUILD_ASSERT(sizeof(struct nvme_cqe) == 16);
 #define NVME_CNS_NS_DESC_LIST   0x03
 #define NVME_CNS_CS_NS          0x05
 #define NVME_CNS_CS_CTRL        0x06
+#define NVME_CNS_CS_NS_ACTIVE   0x07
+#define NVME_CNS_CSI_NS         0x08
+#define NVME_CNS_IOCS           0x1c
 
 #define NVME_CSI_NVM 0x00
+#define NVME_CSI_KV  0x01
 
 /* Namespace identification descriptor types */
 #define NVME_NIDT_EUI64 0x01
@@ -168,6 +194,7 @@ BUILD_ASSERT(sizeof(struct nvme_cqe) == 16);
 #define NVME_LOG_ERROR    0x01
 #define NVME_LOG_SMART    0x02
 #define NVME_LOG_FW_SLOT  0x03
+#define NVME_LOG_EFFECTS  0x05
 
 /* Features */
 #define NVME_FEAT_ARBITRATION   0x01
@@ -180,6 +207,8 @@ BUILD_ASSERT(sizeof(struct nvme_cqe) == 16);
 #define NVME_FEAT_IRQ_CONFIG    0x09
 #define NVME_FEAT_WRITE_ATOMIC  0x0a
 #define NVME_FEAT_ASYNC_EVENT   0x0b
+#define NVME_FEAT_IOCS_PROFILE  0x19
+#define NVME_FEAT_KV_CONFIG     0x20
 
 /* Identify Controller byte offsets */
 #define NVME_IDC_VID     0
@@ -234,6 +263,26 @@ BUILD_ASSERT(sizeof(struct nvme_cqe) == 16);
 #define NVME_SMART_POWER_CYCLES   112
 #define NVME_SMART_POWER_ON_HOURS 128
 #define NVME_SMART_MEDIA_ERRORS   160
+
+/* Identify Namespace, Key Value command set (CNS 05h, CSI 01h) */
+#define NVME_IDKV_NSZE  0
+#define NVME_IDKV_NUSE  16
+#define NVME_IDKV_NKVF  25
+#define NVME_IDKV_NOVG  32
+#define NVME_IDKV_NGUID 48
+#define NVME_IDKV_KVF0  72
+/* KV format descriptor */
+#define NVME_KVF_KML    0
+#define NVME_KVF_VML    4
+#define NVME_KVF_MNK    8
+
+/* I/O command set independent Identify Namespace (CNS 08h) */
+#define NVME_IDCSI_NSTAT 14
+
+/* Commands Supported and Effects log: CSUPP */
+#define NVME_EFFECTS_CSUPP BIT(0)
+#define NVME_EFFECTS_LBCC  BIT(1)
+#define NVME_EFFECTS_IOCS  1024
 
 #define NVME_IDENTIFY_SIZE 4096
 #define NVME_LOG_SMART_SIZE 512

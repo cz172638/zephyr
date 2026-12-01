@@ -171,6 +171,60 @@ config PCIE_EPF_NVME_SHELL
 	default y
 	depends on SHELL
 
+config PCIE_EPF_NVME_KV
+	bool "Key Value namespaces"
+	select CRC
+	help
+	  Two NVMe Key Value command set namespaces after the disk ones on
+	  an instance with kv-disk: one keeps values as given, one takes
+	  fp16 vectors (KV cache tensors) and keeps them quantized to int6
+	  (26 B per 32 values), returning fp16. Store completes into a RAM
+	  write-back cache; values go to a log in GPT partition
+	  kv-partition of kv-disk when idle, on Flush and when the cache
+	  needs room. Keys up to 16 B, values up to the MDTS.
+
+if PCIE_EPF_NVME_KV
+
+config PCIE_EPF_NVME_KV_MAX_KEYS
+	int "Keys of the index"
+	default 65536
+	help
+	  Power of two. Every key, on the disk or not, takes an index entry
+	  of about 80 B (and 4 B of hash bucket) from the arena; deleted keys
+	  keep theirs until the log segment of the tombstone is cleaned.
+
+config PCIE_EPF_NVME_KV_CACHE_KB
+	int "Index and value cache arena without kv-memory-region [KiB]"
+	default 8192
+	help
+	  Static arena for the index and the value cache of an instance
+	  without kv-memory-region.
+
+config PCIE_EPF_NVME_KV_SEGMENT_KB
+	int "Log segment size [KiB]"
+	default 4096
+	help
+	  Unit of the circular log on the disk and of cleaning: the oldest
+	  segment is copied forward when only one is left free. At least
+	  the MDTS plus two sectors.
+
+config PCIE_EPF_NVME_KV_MAX_SEGMENTS
+	int "Most log segments"
+	default 1024
+	help
+	  Limits the part of the partition used, and the work of the scan
+	  of every record header at boot.
+
+config PCIE_EPF_NVME_KV_WB_DELAY_MS
+	int "Write-back delay [ms]"
+	default 1000
+	help
+	  A value stored is written to the disk once it has been dirty this
+	  long and the function is idle; sooner when the cache is more than
+	  half full, on Flush and on shutdown.
+
+endif # PCIE_EPF_NVME_KV
+
 endif # PCIE_EPF_NVME
 
 config PCIE_EPF_VNTB

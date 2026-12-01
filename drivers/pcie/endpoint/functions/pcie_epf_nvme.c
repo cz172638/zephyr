@@ -26,6 +26,12 @@
  * flush and write zeroes commands are implemented here, executed one at a
  * time by one thread.
  *
+ * With kv-disk two Key Value command set namespaces follow the disk ones
+ * (CAP.CSS I/O command sets; a host that enables them with CC.CSS 110b
+ * sees them, Linux as /dev/ngXnY for passthrough): the first keeps values
+ * as given, the second takes fp16 vectors and keeps them as int6. Both
+ * share one store (pcie_epf_nvme_kv.c) on a GPT partition of that disk.
+ *
  * Only pcie_epc.h is used: the function knows nothing about the
  * controller.
  */
@@ -52,6 +58,7 @@
 #endif
 
 #include "pcie_epf_nvme.h"
+#include "pcie_epf_nvme_kv.h"
 
 LOG_MODULE_REGISTER(pcie_epf_nvme, CONFIG_PCIE_EP_LOG_LEVEL);
 
@@ -66,6 +73,10 @@ LOG_MODULE_REGISTER(pcie_epf_nvme, CONFIG_PCIE_EP_LOG_LEVEL);
 
 BUILD_ASSERT(IS_POWER_OF_TWO(MDTS_BYTES) && MDTS_BYTES >= MPS,
 	     "MDTS must be a power of two of at least 4 KiB");
+#ifdef CONFIG_PCIE_EPF_NVME_KV
+BUILD_ASSERT(IS_POWER_OF_TWO(CONFIG_PCIE_EPF_NVME_KV_MAX_KEYS),
+	     "CONFIG_PCIE_EPF_NVME_KV_MAX_KEYS must be a power of two");
+#endif
 
 /* class code of an NVM Express I/O controller */
 #define NVME_CLASS 0x010802U
@@ -101,6 +112,8 @@ struct nvme_ns {
 	uint64_t nsze;
 	uint32_t lba_size;
 	uint8_t lbads;
+	uint8_t csi;
+	uint8_t kv_space;
 };
 
 struct epf_nvme_config {
@@ -111,6 +124,17 @@ struct epf_nvme_config {
 	size_t mem_size;
 	const char *const *disks;
 	uint8_t n_disks;
+	/* disk namespaces, then the KV ones */
+	uint8_t n_ns;
+	struct kv_store *kv;
+	const char *kv_disk;
+	uint8_t kv_part;
+	uintptr_t kv_arena;
+	size_t kv_arena_size;
+	bool kv_arena_phys;
+	uint8_t *kv_rbuf;
+	uint8_t *kv_wbuf;
+	struct kv_seg *kv_segs;
 	const char *serial;
 	const char *model;
 	uint16_t io_queues;
@@ -178,7 +202,9 @@ struct epf_nvme_data {
 	uint32_t feat_coalesce;
 	uint32_t feat_atomic;
 	uint32_t feat_aec;
+	uint32_t feat_kv;
 	uint32_t irq_cd; /* coalescing disabled, per vector (first 32) */
+	atomic_t kv_format_req;
 
 	struct epf_nvme_stats st;
 	int64_t boot_ms;
@@ -216,12 +242,14 @@ static uint64_t nvme_cap(const struct epf_nvme_config *cfg)
 {
 	/*
 	 * Contiguous queues required, 4 KiB pages only, doorbell stride 4 B,
-	 * NVM command set, no NSSR, boot partitions, CMB or PMR. TO covers a
+	 * NVM command set (and the I/O command sets with KV namespaces), no
+	 * NSSR, boot partitions, CMB or PMR. TO covers a
 	 * backend that spins a disk up on the first identify.
 	 */
 	return NVME_CAP_MQES(cfg->mqes - 1U) | NVME_CAP_CQR |
 	       NVME_CAP_TO(CONFIG_PCIE_EPF_NVME_READY_TIMEOUT_MS / 500U) | NVME_CAP_CSS_NVM |
-	       NVME_CAP_MPSMIN(0) | NVME_CAP_MPSMAX(0);
+	       (cfg->kv != NULL ? NVME_CAP_CSS_IOCS : 0U) | NVME_CAP_MPSMIN(0) |
+	       NVME_CAP_MPSMAX(0);
 }
 
 /* Host memory access: refused without bus mastering (outbound faults) */
@@ -475,23 +503,36 @@ static uint16_t prp_parse(struct epf_nvme_data *d, const struct nvme_sqe *e, uin
 	return NVME_SC_SUCCESS;
 }
 
-/* Move @len bytes of the command data between d->buf and the host */
-static uint16_t data_xfer(struct epf_nvme_data *d, const struct nvme_sqe *e, uint32_t len,
-			  bool to_host)
+/*
+ * Move the first @len bytes of a command buffer of @buf_len bytes between
+ * d->buf and the host: the PRPs describe the whole buffer (PRP2 is a list
+ * pointer by the buffer size, not by what is moved).
+ */
+static uint16_t data_xfer_part(struct epf_nvme_data *d, const struct nvme_sqe *e,
+			       uint32_t buf_len, uint32_t len, bool to_host)
 {
-	uint16_t status = prp_parse(d, e, len);
+	uint16_t status = prp_parse(d, e, buf_len);
 	uint32_t off = 0;
 
 	if (status != NVME_SC_SUCCESS) {
 		return status;
 	}
-	for (uint32_t i = 0; i < d->nseg; i++) {
-		if (host_xfer(d, d->seg[i].pci, &d->buf[off], d->seg[i].len, to_host) != 0) {
+	for (uint32_t i = 0; i < d->nseg && off < len; i++) {
+		uint32_t n = MIN(d->seg[i].len, len - off);
+
+		if (host_xfer(d, d->seg[i].pci, &d->buf[off], n, to_host) != 0) {
 			return NVME_SC_DATA_XFER_ERROR;
 		}
-		off += d->seg[i].len;
+		off += n;
 	}
 	return NVME_SC_SUCCESS;
+}
+
+/* Move @len bytes of the command data between d->buf and the host */
+static inline uint16_t data_xfer(struct epf_nvme_data *d, const struct nvme_sqe *e,
+				 uint32_t len, bool to_host)
+{
+	return data_xfer_part(d, e, len, len, to_host);
 }
 
 /*
@@ -511,11 +552,25 @@ static struct nvme_ns *ns_get(struct epf_nvme_data *d, uint32_t nsid)
 	uint32_t count = 0, size = 0;
 	int ret;
 
-	if (nsid == 0U || nsid > cfg->n_disks) {
+	if (nsid == 0U || nsid > cfg->n_ns) {
 		return NULL;
 	}
 	ns = &d->ns[nsid - 1U];
 	if (ns->ready) {
+		return ns;
+	}
+	if (nsid > cfg->n_disks) {
+		/* the KV store opens with the first of its namespaces */
+		if (!IS_ENABLED(CONFIG_PCIE_EPF_NVME_KV) ||
+		    (!cfg->kv->open && kv_open(cfg->kv, cfg->kv_disk, cfg->kv_part) != 0)) {
+			return ns;
+		}
+		ns->csi = NVME_CSI_KV;
+		ns->kv_space = (uint8_t)(nsid - cfg->n_disks - 1U);
+		ns->ready = true;
+		LOG_INF("namespace %u: key value%s on %s partition %u", nsid,
+			ns->kv_space == KV_NS_INT6 ? ", fp16 kept as int6" : "", cfg->kv_disk,
+			cfg->kv_part);
 		return ns;
 	}
 	name = cfg->disks[nsid - 1U];
@@ -544,11 +599,24 @@ static struct nvme_ns *ns_get(struct epf_nvme_data *d, uint32_t nsid)
 	return ns;
 }
 
-static inline bool ns_active(struct epf_nvme_data *d, uint32_t nsid)
+/*
+ * Active namespace of an enabled command set: the KV namespaces only when
+ * the host selected the I/O command sets (CC.CSS 110b).
+ */
+static struct nvme_ns *ns_usable(struct epf_nvme_data *d, uint32_t nsid)
 {
 	struct nvme_ns *ns = ns_get(d, nsid);
 
-	return ns != NULL && ns->ready;
+	if (ns == NULL || !ns->ready ||
+	    (ns->csi != NVME_CSI_NVM && NVME_CC_CSS(d->cc) != NVME_CC_CSS_IOCS)) {
+		return NULL;
+	}
+	return ns;
+}
+
+static inline bool ns_active(struct epf_nvme_data *d, uint32_t nsid)
+{
+	return ns_usable(d, nsid) != NULL;
 }
 
 /* Serial number and EUI-64 from the Device Serial Number capability */
@@ -617,7 +685,9 @@ static void build_id_ctrl(struct epf_nvme_data *d, uint8_t *p)
 	sys_put_le16(373, &p[NVME_IDC_CCTEMP]);
 	p[NVME_IDC_SQES] = (NVME_SQES << 4) | NVME_SQES;
 	p[NVME_IDC_CQES] = (NVME_CQES << 4) | NVME_CQES;
-	sys_put_le32(cfg->n_disks, &p[NVME_IDC_NN]);
+	/* Commands Supported and Effects log */
+	p[NVME_IDC_LPA] = BIT(1);
+	sys_put_le32(cfg->n_ns, &p[NVME_IDC_NN]);
 	sys_put_le16(NVME_ONCS_WRITE_ZEROES, &p[NVME_IDC_ONCS]);
 	p[NVME_IDC_VWC] = IS_ENABLED(CONFIG_PCIE_EPF_NVME_VWC) ? 1 : 0;
 	snprintf((char *)&p[NVME_IDC_SUBNQN], 256, "nqn.2014-08.org.zephyrproject:nvme:%s",
@@ -640,10 +710,10 @@ static void put_nguid(struct epf_nvme_data *d, uint32_t nsid, uint8_t *p)
 
 static void build_id_ns(struct epf_nvme_data *d, uint32_t nsid, uint8_t *p)
 {
-	struct nvme_ns *ns = ns_get(d, nsid);
+	struct nvme_ns *ns = ns_usable(d, nsid);
 
 	memset(p, 0, NVME_IDENTIFY_SIZE);
-	if (ns == NULL || !ns->ready) {
+	if (ns == NULL || ns->csi != NVME_CSI_NVM) {
 		return; /* NSZE 0: inactive, the host skips it */
 	}
 	sys_put_le64(ns->nsze, &p[NVME_IDN_NSZE]);
@@ -658,8 +728,33 @@ static void build_id_ns(struct epf_nvme_data *d, uint32_t nsid, uint8_t *p)
 	p[NVME_IDN_LBAF0 + 2] = ns->lbads;
 }
 
+/* Identify Namespace of the Key Value command set */
+static void build_id_kv(struct epf_nvme_data *d, const struct nvme_ns *ns, uint32_t nsid,
+			uint8_t *p)
+{
+	const struct epf_nvme_config *cfg = d->dev->config;
+	uint8_t *kvf = &p[NVME_IDKV_KVF0];
+
+	memset(p, 0, NVME_IDENTIFY_SIZE);
+	if (!IS_ENABLED(CONFIG_PCIE_EPF_NVME_KV) || ns->csi != NVME_CSI_KV) {
+		return;
+	}
+	/* bytes, the store of both namespaces */
+	sys_put_le64(kv_capacity(cfg->kv), &p[NVME_IDKV_NSZE]);
+	sys_put_le64(kv_used(cfg->kv), &p[NVME_IDKV_NUSE]);
+	p[NVME_IDKV_NKVF] = 0;
+	sys_put_le32(cfg->kv->ss, &p[NVME_IDKV_NOVG]);
+	if (d->eui64 != 0U) {
+		put_nguid(d, nsid, &p[NVME_IDKV_NGUID]);
+	}
+	sys_put_le16(KV_KEY_MAX, &kvf[NVME_KVF_KML]);
+	sys_put_le32(MDTS_BYTES, &kvf[NVME_KVF_VML]);
+	sys_put_le32(CONFIG_PCIE_EPF_NVME_KV_MAX_KEYS, &kvf[NVME_KVF_MNK]);
+}
+
 static void build_ns_descs(struct epf_nvme_data *d, uint32_t nsid, uint8_t *p)
 {
+	const struct nvme_ns *ns = &d->ns[nsid - 1U];
 	size_t i = 0;
 
 	memset(p, 0, NVME_IDENTIFY_SIZE);
@@ -671,7 +766,7 @@ static void build_ns_descs(struct epf_nvme_data *d, uint32_t nsid, uint8_t *p)
 	}
 	p[i] = NVME_NIDT_CSI;
 	p[i + 1] = 1;
-	p[i + 4] = NVME_CSI_NVM;
+	p[i + 4] = ns->csi;
 }
 
 static uint16_t adm_identify(struct epf_nvme_data *d, const struct nvme_sqe *e)
@@ -685,7 +780,7 @@ static uint16_t adm_identify(struct epf_nvme_data *d, const struct nvme_sqe *e)
 	switch (cns) {
 	case NVME_CNS_NS:
 		/* allocated but inactive: zeros */
-		if (nsid == 0U || nsid > cfg->n_disks) {
+		if (nsid == 0U || nsid > cfg->n_ns) {
 			return NVME_SC_INVALID_NS | NVME_STATUS_DNR;
 		}
 		build_id_ns(d, nsid, p);
@@ -698,11 +793,39 @@ static uint16_t adm_identify(struct epf_nvme_data *d, const struct nvme_sqe *e)
 			return NVME_SC_INVALID_NS | NVME_STATUS_DNR;
 		}
 		memset(p, 0, NVME_IDENTIFY_SIZE);
-		for (uint32_t n = nsid + 1U, i = 0; n <= cfg->n_disks; n++) {
+		for (uint32_t n = nsid + 1U, i = 0; n <= cfg->n_ns; n++) {
 			if (ns_active(d, n)) {
 				sys_put_le32(n, &p[4U * i++]);
 			}
 		}
+		break;
+	case NVME_CNS_CS_NS_ACTIVE:
+		if (nsid >= 0xfffffffeU) {
+			return NVME_SC_INVALID_NS | NVME_STATUS_DNR;
+		}
+		memset(p, 0, NVME_IDENTIFY_SIZE);
+		for (uint32_t n = nsid + 1U, i = 0; n <= cfg->n_ns; n++) {
+			struct nvme_ns *ns = ns_usable(d, n);
+
+			if (ns != NULL && ns->csi == csi) {
+				sys_put_le32(n, &p[4U * i++]);
+			}
+		}
+		break;
+	case NVME_CNS_CSI_NS:
+		/* I/O command set independent: ready or not */
+		if (nsid == 0U || nsid > cfg->n_ns) {
+			return NVME_SC_INVALID_NS | NVME_STATUS_DNR;
+		}
+		memset(p, 0, NVME_IDENTIFY_SIZE);
+		if (ns_active(d, nsid)) {
+			p[NVME_IDCSI_NSTAT] = BIT(0);
+		}
+		break;
+	case NVME_CNS_IOCS:
+		/* one combination: NVM, plus Key Value with the KV namespaces */
+		memset(p, 0, NVME_IDENTIFY_SIZE);
+		sys_put_le64(BIT64(NVME_CSI_NVM) | (cfg->kv != NULL ? BIT64(NVME_CSI_KV) : 0U), p);
 		break;
 	case NVME_CNS_NS_DESC_LIST:
 		if (!ns_active(d, nsid)) {
@@ -710,14 +833,22 @@ static uint16_t adm_identify(struct epf_nvme_data *d, const struct nvme_sqe *e)
 		}
 		build_ns_descs(d, nsid, p);
 		break;
-	case NVME_CNS_CS_NS:
-		if (!ns_active(d, nsid)) {
+	case NVME_CNS_CS_NS: {
+		struct nvme_ns *ns = ns_usable(d, nsid);
+
+		if (ns == NULL) {
 			return NVME_SC_INVALID_NS | NVME_STATUS_DNR;
 		}
-		__fallthrough;
+		if (csi != ns->csi) {
+			return NVME_SC_INVALID_FIELD | NVME_STATUS_DNR;
+		}
+		/* NVM: nothing beyond the base structure */
+		build_id_kv(d, ns, nsid, p);
+		break;
+	}
 	case NVME_CNS_CS_CTRL:
-		/* NVM command set specific structures: nothing beyond the base */
-		if (csi != NVME_CSI_NVM) {
+		/* nothing beyond the base structure in either command set */
+		if (csi != NVME_CSI_NVM && (csi != NVME_CSI_KV || cfg->kv == NULL)) {
 			return NVME_SC_INVALID_FIELD | NVME_STATUS_DNR;
 		}
 		memset(p, 0, NVME_IDENTIFY_SIZE);
@@ -737,6 +868,7 @@ static void put_le128(uint64_t v, uint8_t *p)
 
 static uint16_t adm_get_log(struct epf_nvme_data *d, const struct nvme_sqe *e)
 {
+	const struct epf_nvme_config *cfg = d->dev->config;
 	uint32_t cdw10 = NVME_SQE_CDW(e, 10);
 	uint8_t lid = cdw10 & 0xffU;
 	uint32_t numd = (cdw10 >> 16) | ((NVME_SQE_CDW(e, 11) & 0xffffU) << 16);
@@ -773,6 +905,41 @@ static uint16_t adm_get_log(struct epf_nvme_data *d, const struct nvme_sqe *e)
 		put_le128(d->st.writes, &log[NVME_SMART_HOST_WRITES]);
 		put_le128(1, &log[NVME_SMART_POWER_CYCLES]);
 		put_le128((uint64_t)up_s / 3600U, &log[NVME_SMART_POWER_ON_HOURS]);
+		break;
+	}
+	case NVME_LOG_EFFECTS: {
+		static const uint8_t adm[] = {
+			NVME_ADM_DELETE_SQ, NVME_ADM_CREATE_SQ, NVME_ADM_GET_LOG,
+			NVME_ADM_DELETE_CQ, NVME_ADM_CREATE_CQ, NVME_ADM_IDENTIFY,
+			NVME_ADM_ABORT,     NVME_ADM_SET_FEAT,  NVME_ADM_GET_FEAT,
+			NVME_ADM_AER,       NVME_ADM_KEEP_ALIVE,
+		};
+		uint8_t csi = NVME_SQE_CDW(e, 14) >> 24;
+		uint8_t *io = &log[NVME_EFFECTS_IOCS];
+
+		size = 4096;
+		for (size_t i = 0; i < ARRAY_SIZE(adm); i++) {
+			sys_put_le32(NVME_EFFECTS_CSUPP, &log[4U * adm[i]]);
+		}
+		if (csi == NVME_CSI_NVM) {
+			sys_put_le32(NVME_EFFECTS_CSUPP, &io[4U * NVME_CMD_FLUSH]);
+			sys_put_le32(NVME_EFFECTS_CSUPP | NVME_EFFECTS_LBCC,
+				     &io[4U * NVME_CMD_WRITE]);
+			sys_put_le32(NVME_EFFECTS_CSUPP, &io[4U * NVME_CMD_READ]);
+			sys_put_le32(NVME_EFFECTS_CSUPP | NVME_EFFECTS_LBCC,
+				     &io[4U * NVME_CMD_WRITE_ZEROES]);
+		} else if (csi == NVME_CSI_KV && cfg->kv != NULL) {
+			sys_put_le32(NVME_EFFECTS_CSUPP, &io[4U * NVME_CMD_FLUSH]);
+			sys_put_le32(NVME_EFFECTS_CSUPP | NVME_EFFECTS_LBCC,
+				     &io[4U * NVME_KV_STORE]);
+			sys_put_le32(NVME_EFFECTS_CSUPP, &io[4U * NVME_KV_RETRIEVE]);
+			sys_put_le32(NVME_EFFECTS_CSUPP, &io[4U * NVME_KV_LIST]);
+			sys_put_le32(NVME_EFFECTS_CSUPP | NVME_EFFECTS_LBCC,
+				     &io[4U * NVME_KV_DELETE]);
+			sys_put_le32(NVME_EFFECTS_CSUPP, &io[4U * NVME_KV_EXIST]);
+		} else {
+			return NVME_SC_INVALID_FIELD | NVME_STATUS_DNR;
+		}
 		break;
 	}
 	case NVME_LOG_FW_SLOT: {
@@ -903,6 +1070,7 @@ static uint16_t adm_delete_cq(struct epf_nvme_data *d, const struct nvme_sqe *e)
 
 static uint16_t adm_get_feat(struct epf_nvme_data *d, const struct nvme_sqe *e, uint32_t *dw0)
 {
+	const struct epf_nvme_config *cfg = d->dev->config;
 	uint8_t fid = NVME_SQE_CDW(e, 10) & 0xffU;
 	uint8_t sel = (NVME_SQE_CDW(e, 10) >> 8) & 0x7U;
 	uint32_t cdw11 = NVME_SQE_CDW(e, 11);
@@ -957,6 +1125,16 @@ static uint16_t adm_get_feat(struct epf_nvme_data *d, const struct nvme_sqe *e, 
 		break;
 	case NVME_FEAT_ASYNC_EVENT:
 		*dw0 = sel == 1U ? 0U : d->feat_aec;
+		break;
+	case NVME_FEAT_IOCS_PROFILE:
+		/* combination 0 of Identify CNS 1Ch, the only one */
+		*dw0 = 0;
+		break;
+	case NVME_FEAT_KV_CONFIG:
+		if (cfg->kv == NULL) {
+			return NVME_SC_INVALID_FIELD | NVME_STATUS_DNR;
+		}
+		*dw0 = sel == 1U ? 0U : d->feat_kv;
 		break;
 	default:
 		return NVME_SC_INVALID_FIELD | NVME_STATUS_DNR;
@@ -1034,6 +1212,18 @@ static uint16_t adm_set_feat(struct epf_nvme_data *d, const struct nvme_sqe *e, 
 		break;
 	case NVME_FEAT_ASYNC_EVENT:
 		d->feat_aec = cdw11;
+		break;
+	case NVME_FEAT_IOCS_PROFILE:
+		if ((cdw11 & 0x1ffU) != 0U) {
+			return NVME_SC_IOCS_COMBINATION | NVME_STATUS_DNR;
+		}
+		break;
+	case NVME_FEAT_KV_CONFIG:
+		/* bit 0: error on delete of a key that does not exist */
+		if (cfg->kv == NULL) {
+			return NVME_SC_INVALID_FIELD | NVME_STATUS_DNR;
+		}
+		d->feat_kv = cdw11 & BIT(0);
 		break;
 	default:
 		return NVME_SC_INVALID_FIELD | NVME_STATUS_DNR;
@@ -1180,7 +1370,119 @@ static uint16_t io_write_zeroes(struct epf_nvme_data *d, const struct nvme_ns *n
 	return NVME_SC_SUCCESS;
 }
 
-static uint16_t io_exec(struct epf_nvme_data *d, const struct nvme_sqe *e)
+static uint16_t kv_status(int ret)
+{
+	switch (ret) {
+	case 0:
+		return NVME_SC_SUCCESS;
+	case -ENOENT:
+		return NVME_SC_KV_NO_KEY | NVME_STATUS_DNR;
+	case -EEXIST:
+		return NVME_SC_KV_KEY_EXISTS | NVME_STATUS_DNR;
+	case -EINVAL:
+		return NVME_SC_KV_KEY_SIZE | NVME_STATUS_DNR;
+	case -EMSGSIZE:
+		return NVME_SC_KV_VALUE_SIZE | NVME_STATUS_DNR;
+	case -ENOSPC:
+		return NVME_SC_KV_CAPACITY | NVME_STATUS_DNR;
+	case -EBADMSG:
+		return NVME_SC_KV_UNRECOVERED | NVME_STATUS_DNR;
+	case -EIO:
+		return NVME_SC_WRITE_FAULT;
+	default:
+		return NVME_SC_INTERNAL;
+	}
+}
+
+/*
+ * Key Value command set: key in CDW2, CDW3, CDW14, CDW15 (bytes 0..15),
+ * key length CDW11[7:0], value or buffer size CDW10.
+ */
+static uint16_t io_kv(struct epf_nvme_data *d, const struct nvme_ns *ns,
+		      const struct nvme_sqe *e, uint32_t *dw0)
+{
+	const struct epf_nvme_config *cfg = d->dev->config;
+	struct kv_store *kv = cfg->kv;
+	uint32_t size = NVME_SQE_CDW(e, 10);
+	uint32_t cdw11 = NVME_SQE_CDW(e, 11);
+	uint8_t klen = cdw11 & 0xffU;
+	uint8_t key[KV_KEY_MAX];
+	uint32_t len = 0, opts = 0;
+	uint16_t status;
+	int ret;
+
+	sys_put_le32(NVME_SQE_CDW(e, 2), &key[0]);
+	sys_put_le32(NVME_SQE_CDW(e, 3), &key[4]);
+	sys_put_le32(NVME_SQE_CDW(e, 14), &key[8]);
+	sys_put_le32(NVME_SQE_CDW(e, 15), &key[12]);
+
+	switch (NVME_SQE_OPC(e)) {
+	case NVME_CMD_FLUSH:
+		return kv_status(kv_flush(kv));
+	case NVME_KV_STORE:
+		if (klen == 0U || klen > KV_KEY_MAX) {
+			return NVME_SC_KV_KEY_SIZE | NVME_STATUS_DNR;
+		}
+		if (size > MDTS_BYTES) {
+			return NVME_SC_KV_VALUE_SIZE | NVME_STATUS_DNR;
+		}
+		if (size != 0U) {
+			status = data_xfer(d, e, size, false);
+			if (status != NVME_SC_SUCCESS) {
+				return status;
+			}
+		}
+		if ((cdw11 & NVME_KV_STORE_MUST_EXIST) != 0U) {
+			opts |= KV_PUT_MUST_EXIST;
+		}
+		if ((cdw11 & NVME_KV_STORE_MUST_NOT_EXIST) != 0U) {
+			opts |= KV_PUT_MUST_NOT_EXIST;
+		}
+		ret = kv_put(kv, ns->kv_space, key, klen, d->buf, size, opts);
+		if (ret == 0) {
+			d->st.writes++;
+			d->st.bytes_written += size;
+		}
+		return kv_status(ret);
+	case NVME_KV_RETRIEVE:
+		size = MIN(size, MDTS_BYTES);
+		ret = kv_get(kv, ns->kv_space, key, klen, d->buf, size, &len);
+		if (ret != 0) {
+			return kv_status(ret);
+		}
+		/* the start of a value larger than the buffer, DW0 its size */
+		*dw0 = len;
+		len = MIN(size, len);
+		if (len != 0U) {
+			status = data_xfer_part(d, e, size, len, true);
+			if (status != NVME_SC_SUCCESS) {
+				return status;
+			}
+		}
+		d->st.reads++;
+		d->st.bytes_read += len;
+		return NVME_SC_SUCCESS;
+	case NVME_KV_DELETE:
+		return kv_status(kv_del(kv, ns->kv_space, key, klen, (d->feat_kv & BIT(0)) != 0U));
+	case NVME_KV_EXIST:
+		return kv_status(kv_exist(kv, ns->kv_space, key, klen));
+	case NVME_KV_LIST:
+		if (klen > KV_KEY_MAX) {
+			return NVME_SC_KV_KEY_SIZE | NVME_STATUS_DNR;
+		}
+		size = MIN(size, MDTS_BYTES);
+		if (size < 4U) {
+			return NVME_SC_INVALID_FIELD | NVME_STATUS_DNR;
+		}
+		len = kv_list(kv, ns->kv_space, key, klen, d->buf, size);
+		memset(&d->buf[len], 0, size - len);
+		return data_xfer(d, e, size, true);
+	default:
+		return NVME_SC_INVALID_OPCODE | NVME_STATUS_DNR;
+	}
+}
+
+static uint16_t io_exec(struct epf_nvme_data *d, const struct nvme_sqe *e, uint32_t *dw0)
 {
 	const struct epf_nvme_config *cfg = d->dev->config;
 	uint8_t opc = NVME_SQE_OPC(e);
@@ -1189,6 +1491,7 @@ static uint16_t io_exec(struct epf_nvme_data *d, const struct nvme_sqe *e)
 	const char *disk;
 
 	d->st.cmds++;
+	*dw0 = 0;
 	if (NVME_SQE_FUSE(e) != 0U) {
 		return NVME_SC_INVALID_FIELD | NVME_STATUS_DNR;
 	}
@@ -1200,12 +1503,19 @@ static uint16_t io_exec(struct epf_nvme_data *d, const struct nvme_sqe *e)
 				return NVME_SC_WRITE_FAULT;
 			}
 		}
+		if (IS_ENABLED(CONFIG_PCIE_EPF_NVME_KV) && cfg->kv != NULL &&
+		    kv_flush(cfg->kv) != 0) {
+			return NVME_SC_WRITE_FAULT;
+		}
 		return NVME_SC_SUCCESS;
 	}
 	/* a host normally identifies first; probe here too for one that did not */
-	ns = ns_get(d, nsid);
-	if (ns == NULL || !ns->ready) {
+	ns = ns_usable(d, nsid);
+	if (ns == NULL) {
 		return NVME_SC_INVALID_NS | NVME_STATUS_DNR;
+	}
+	if (IS_ENABLED(CONFIG_PCIE_EPF_NVME_KV) && ns->csi == NVME_CSI_KV) {
+		return io_kv(d, ns, e, dw0);
 	}
 	disk = cfg->disks[nsid - 1U];
 
@@ -1247,6 +1557,9 @@ static void ctrl_disable(struct epf_nvme_data *d, bool shutdown)
 				(void)disk_access_ioctl(cfg->disks[i], DISK_IOCTL_CTRL_SYNC, NULL);
 			}
 		}
+		if (IS_ENABLED(CONFIG_PCIE_EPF_NVME_KV) && shutdown && cfg->kv != NULL) {
+			(void)kv_flush(cfg->kv);
+		}
 	}
 	d->enabled = false;
 	queues_reset(d);
@@ -1272,7 +1585,10 @@ static void ctrl_enable(struct epf_nvme_data *d)
 	uint16_t sqs = NVME_AQA_ASQS(aqa) + 1U;
 	uint16_t cqs = NVME_AQA_ACQS(aqa) + 1U;
 
-	if (NVME_CC_MPS(d->cc) != 0U || NVME_CC_CSS(d->cc) != 0U || NVME_CC_AMS(d->cc) != 0U ||
+	bool css_ok = NVME_CC_CSS(d->cc) == NVME_CC_CSS_NVM ||
+		      (NVME_CC_CSS(d->cc) == NVME_CC_CSS_IOCS && cfg->kv != NULL);
+
+	if (NVME_CC_MPS(d->cc) != 0U || !css_ok || NVME_CC_AMS(d->cc) != 0U ||
 	    NVME_CC_IOSQES(d->cc) != NVME_SQES || NVME_CC_IOCQES(d->cc) != NVME_CQES ||
 	    sqs < 2U || cqs < 2U || ((asq | acq) & MPS_MASK) != 0U) {
 		LOG_ERR("bad configuration: CC %08x AQA %08x ASQ %llx ACQ %llx", d->cc, aqa,
@@ -1313,6 +1629,7 @@ static void ctrl_enable(struct epf_nvme_data *d)
 	d->feat_coalesce = 0;
 	d->feat_atomic = 0;
 	d->feat_aec = 0;
+	d->feat_kv = 0;
 	d->irq_cd = 0;
 
 	if (d->sn[0] == '\0') {
@@ -1406,7 +1723,7 @@ static int process_sq(struct epf_nvme_data *d, uint16_t qid)
 			if (qid == 0U) {
 				post = admin_exec(d, e, &status, &dw0);
 			} else {
-				status = io_exec(d, e);
+				status = io_exec(d, e, &dw0);
 			}
 			if (!d->enabled) {
 				/* a command that touched the controller state */
@@ -1428,6 +1745,27 @@ static int process_sq(struct epf_nvme_data *d, uint16_t qid)
 	return done;
 }
 
+/* KV store upkeep between commands: format asked for, write-back */
+static void kv_service(struct epf_nvme_data *d)
+{
+	const struct epf_nvme_config *cfg = d->dev->config;
+	struct kv_store *kv = cfg->kv;
+
+	if (!IS_ENABLED(CONFIG_PCIE_EPF_NVME_KV) || kv == NULL) {
+		return;
+	}
+	if (atomic_cas(&d->kv_format_req, 1, 0)) {
+		int ret = kv->open ? 0 : kv_open(kv, cfg->kv_disk, cfg->kv_part);
+
+		if (ret == 0 || kv->nseg != 0U) {
+			ret = kv_format(kv);
+		}
+		LOG_INF("%s partition %u: KV store formatted (%d)", cfg->kv_disk, cfg->kv_part,
+			ret);
+	}
+	kv_idle(kv);
+}
+
 static void nvme_thread(void *p1, void *p2, void *p3)
 {
 	const struct device *dev = p1;
@@ -1447,6 +1785,7 @@ static void nvme_thread(void *p1, void *p2, void *p3)
 		poll_cc(d);
 		/* without bus mastering the queues are out of reach */
 		if (!d->enabled || !d->bme) {
+			kv_service(d);
 			k_sleep(K_MSEC(CONFIG_PCIE_EPF_NVME_CC_POLL_MS));
 			continue;
 		}
@@ -1466,6 +1805,9 @@ static void nvme_thread(void *p1, void *p2, void *p3)
 		 * Busy poll while commands come, then back off; the same idea as
 		 * the Linux target's SQ polling work.
 		 */
+		if (busy == 0) {
+			kv_service(d);
+		}
 		if (busy != 0) {
 			last = k_uptime_get();
 			k_yield();
@@ -1606,10 +1948,15 @@ static int cmd_status(const struct shell *sh, size_t argc, char **argv)
 			    d->link ? "up" : "down", d->bme ? "on" : "off",
 			    reg_rd(d, NVME_REG_CC), reg_rd(d, NVME_REG_CSTS),
 			    reg_rd(d, NVME_REG_AQA), d->enabled ? "enabled" : "disabled");
-		for (uint32_t n = 0; n < cfg->n_disks; n++) {
+		for (uint32_t n = 0; n < cfg->n_ns; n++) {
 			const struct nvme_ns *ns = &d->ns[n];
 
-			if (ns->ready) {
+			if (n >= cfg->n_disks) {
+				shell_print(sh, "  ns %u: key value%s, %s partition %u, %s", n + 1U,
+					    n - cfg->n_disks == KV_NS_INT6 ? " (int6)" : "",
+					    cfg->kv_disk, cfg->kv_part,
+					    ns->ready ? "active" : "inactive");
+			} else if (ns->ready) {
 				shell_print(sh, "  ns %u: %s, %llu x %u B (%llu MiB)", n + 1U,
 					    cfg->disks[n], (unsigned long long)ns->nsze,
 					    ns->lba_size,
@@ -1642,6 +1989,72 @@ static int cmd_status(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+#if defined(CONFIG_PCIE_EPF_NVME_KV)
+static int cmd_kv(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	for (int i = 0; i < n_shell_inst; i++) {
+		const struct epf_nvme_config *cfg = shell_inst[i]->config;
+		const struct kv_store *kv = cfg->kv;
+		const struct kv_stats *s;
+
+		if (kv == NULL) {
+			continue;
+		}
+		s = &kv->st;
+		if (!kv->open) {
+			shell_print(sh, "%s: KV store on %s partition %u not open",
+				    shell_inst[i]->name, cfg->kv_disk, cfg->kv_part);
+			continue;
+		}
+		shell_print(sh, "%s: %s partition %u (LBA %u +%u), %u segments x %u KiB, "
+			    "%u free, head %u seq %llu", shell_inst[i]->name, kv->disk, kv->part,
+			    kv->part_lba, kv->part_secs, kv->nseg, kv->m.seg_bytes / 1024U,
+			    kv->nfree, kv->head, (unsigned long long)kv->max_seq);
+		shell_print(sh, "  keys %u + %u int6 (index %u of %u), disk %llu of %llu KiB",
+			    kv->nkeys[KV_NS_PLAIN], kv->nkeys[KV_NS_INT6], kv->nent,
+			    kv->m.max_keys, (unsigned long long)(kv->live_secs * kv->ss / 1024U),
+			    (unsigned long long)(kv_capacity(kv) / 1024U));
+		shell_print(sh, "  cache %llu KiB of %zu KiB, dirty %llu KiB",
+			    (unsigned long long)(kv->cached_bytes / 1024U), kv->heap_size / 1024U,
+			    (unsigned long long)(kv->dirty_secs * kv->ss / 1024U));
+		shell_print(sh, "  put %llu (%llu B in, %llu B kept), get %llu (hit %llu, "
+			    "miss %llu), del %llu",
+			    s->puts, s->in_bytes, s->stored_bytes, s->gets, s->hits, s->misses,
+			    s->dels);
+		shell_print(sh, "  evictions %llu, written %llu records / %llu B, cleaned %u "
+			    "(copied %u, dropped %u), I/O errors %u, CRC errors %u", s->evictions,
+			    s->wb_records, s->wb_bytes, s->gc_runs, s->gc_copied, s->gc_dropped,
+			    s->io_errors, s->crc_errors);
+	}
+	return 0;
+}
+
+static int cmd_kv_format(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argv);
+
+	if (argc != 2 || strcmp(argv[1], "yes") != 0) {
+		shell_error(sh, "drops every key: nvme_epf kv-format yes");
+		return -EINVAL;
+	}
+	for (int i = 0; i < n_shell_inst; i++) {
+		const struct epf_nvme_config *cfg = shell_inst[i]->config;
+		struct epf_nvme_data *d = shell_inst[i]->data;
+
+		if (cfg->kv != NULL) {
+			/* done by the function's thread between commands */
+			atomic_set(&d->kv_format_req, 1);
+			shell_print(sh, "%s: format of %s partition %u requested",
+				    shell_inst[i]->name, cfg->kv_disk, cfg->kv_part);
+		}
+	}
+	return 0;
+}
+#endif
+
 static int cmd_reset(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
@@ -1659,6 +2072,9 @@ static int cmd_reset(const struct shell *sh, size_t argc, char **argv)
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_nvme_epf,
 	SHELL_CMD(status, NULL, "Controller, queues and statistics", cmd_status),
 	SHELL_CMD(clear, NULL, "Clear the statistics", cmd_reset),
+	IF_ENABLED(CONFIG_PCIE_EPF_NVME_KV,
+		   (SHELL_CMD(kv, NULL, "Key value store", cmd_kv),
+		    SHELL_CMD_ARG(kv-format, NULL, "yes: drop every key", cmd_kv_format, 2, 0),))
 	SHELL_SUBCMD_SET_END);
 SHELL_CMD_REGISTER(nvme_epf, &sub_nvme_epf, "NVMe endpoint function", cmd_status);
 #else
@@ -1741,6 +2157,36 @@ static int epf_nvme_init(const struct device *dev)
 #endif
 	}
 
+	if (IS_ENABLED(CONFIG_PCIE_EPF_NVME_KV) && cfg->kv != NULL) {
+		struct kv_mem m = {
+			.arena = (void *)cfg->kv_arena,
+			.arena_size = cfg->kv_arena_size,
+			.rbuf = cfg->kv_rbuf,
+			.wbuf = cfg->kv_wbuf,
+			.iobuf_size = KV_IOBUF_SIZE(MDTS_BYTES),
+			.segs = cfg->kv_segs,
+			.max_segs = CONFIG_PCIE_EPF_NVME_KV_MAX_SEGMENTS,
+			.max_keys = CONFIG_PCIE_EPF_NVME_KV_MAX_KEYS,
+			.seg_bytes = CONFIG_PCIE_EPF_NVME_KV_SEGMENT_KB * 1024U,
+			.max_value = MDTS_BYTES,
+			.wb_delay_ms = CONFIG_PCIE_EPF_NVME_KV_WB_DELAY_MS,
+		};
+
+#ifdef CONFIG_MMU
+		if (cfg->kv_arena_phys) {
+			k_mem_map_phys_bare((uint8_t **)&m.arena, cfg->kv_arena, cfg->kv_arena_size,
+					    K_MEM_PERM_RW | K_MEM_CACHE_WB);
+		}
+#endif
+		for (uint8_t i = 0; i < cfg->n_disks; i++) {
+			if (strcmp(cfg->disks[i], cfg->kv_disk) == 0) {
+				LOG_WRN("%s is namespace %u too: the host can overwrite the KV "
+					"partition", cfg->kv_disk, i + 1U);
+			}
+		}
+		kv_init(cfg->kv, &m);
+	}
+
 	ret = epf_nvme_setup_bar(dev);
 	if (ret != 0) {
 		return ret;
@@ -1760,7 +2206,7 @@ static int epf_nvme_init(const struct device *dev)
 
 	LOG_INF("%s: fn%u %04x:%04x on %s, %u namespaces, %u I/O queues x %u, MDTS %u KiB",
 		dev->name, cfg->func, cfg->hdr.vendor_id, cfg->hdr.device_id, cfg->epc->name,
-		cfg->n_disks, cfg->io_queues, cfg->mqes, CONFIG_PCIE_EPF_NVME_MDTS_KB);
+		cfg->n_ns, cfg->io_queues, cfg->mqes, CONFIG_PCIE_EPF_NVME_MDTS_KB);
 	return 0;
 }
 
@@ -1779,11 +2225,49 @@ static int epf_nvme_init(const struct device *dev)
 	COND_CODE_1(DT_INST_NODE_HAS_PROP(n, memory_region), (),                                   \
 		    (static uint8_t epf_nvme_bar_##n[0x8000] __aligned(0x8000);))
 
+/* KV namespaces: kv-disk given and CONFIG_PCIE_EPF_NVME_KV */
+#define EPF_NVME_HAS_KV(n)                                                                         \
+	COND_CODE_1(CONFIG_PCIE_EPF_NVME_KV, (DT_INST_NODE_HAS_PROP(n, kv_disk)), (0))
+
+#define EPF_NVME_N_DISKS(n) DT_INST_PROP_LEN_OR(n, disk_names, 0)
+
+#define KV_SEGS  CONFIG_PCIE_EPF_NVME_KV_MAX_SEGMENTS
+#define KV_ARENA (CONFIG_PCIE_EPF_NVME_KV_CACHE_KB * 1024)
+
+#define EPF_NVME_KV_BUFS(n)                                                                        \
+	IF_ENABLED(EPF_NVME_HAS_KV(n),                                                             \
+		   (static struct kv_store epf_nvme_kv_##n;                                       \
+		    static uint8_t epf_nvme_kv_rbuf_##n[KV_IOBUF_SIZE(MDTS_BYTES)] __aligned(64);  \
+		    static uint8_t epf_nvme_kv_wbuf_##n[KV_IOBUF_SIZE(MDTS_BYTES)] __aligned(64);  \
+		    static struct kv_seg epf_nvme_kv_segs_##n[KV_SEGS];                            \
+		    COND_CODE_1(DT_INST_NODE_HAS_PROP(n, kv_memory_region), (),                    \
+				(static uint8_t epf_nvme_kv_arena_##n[KV_ARENA] __aligned(64);))))
+
+#define EPF_NVME_KV_CFG(n)                                                                         \
+	IF_ENABLED(EPF_NVME_HAS_KV(n),                                                             \
+		   (.kv = &epf_nvme_kv_##n,                                                       \
+		    .kv_disk = DT_INST_PROP(n, kv_disk),                                           \
+		    .kv_part = DT_INST_PROP(n, kv_partition),                                      \
+		    .kv_rbuf = epf_nvme_kv_rbuf_##n,                                               \
+		    .kv_wbuf = epf_nvme_kv_wbuf_##n,                                               \
+		    .kv_segs = epf_nvme_kv_segs_##n,                                               \
+		    COND_CODE_1(DT_INST_NODE_HAS_PROP(n, kv_memory_region),                        \
+				(.kv_arena = DT_REG_ADDR(DT_INST_PHANDLE(n, kv_memory_region)),    \
+				 .kv_arena_size =                                                  \
+					 DT_REG_SIZE(DT_INST_PHANDLE(n, kv_memory_region)),        \
+				 .kv_arena_phys = true,),                                          \
+				(.kv_arena = (uintptr_t)epf_nvme_kv_arena_##n,                     \
+				 .kv_arena_size = sizeof(epf_nvme_kv_arena_##n),))))
+
 #define EPF_NVME_DEFINE(n)                                                                         \
-	BUILD_ASSERT(DT_INST_PROP_LEN(n, disk_names) <= MAX_NS,                                    \
-		     "more disk-names than CONFIG_PCIE_EPF_NVME_MAX_NAMESPACES");                  \
+	BUILD_ASSERT(EPF_NVME_N_DISKS(n) + 2 * EPF_NVME_HAS_KV(n) <= MAX_NS,                       \
+		     "more namespaces than CONFIG_PCIE_EPF_NVME_MAX_NAMESPACES");                  \
+	BUILD_ASSERT(EPF_NVME_N_DISKS(n) + EPF_NVME_HAS_KV(n) > 0,                                 \
+		     "no disk-names and no kv-disk");                                              \
 	EPF_NVME_BAR_BUF(n)                                                                        \
-	static const char *const epf_nvme_disks_##n[] = DT_INST_PROP(n, disk_names);              \
+	EPF_NVME_KV_BUFS(n)                                                                        \
+	IF_ENABLED(DT_INST_NODE_HAS_PROP(n, disk_names),                                           \
+		   (static const char *const epf_nvme_disks_##n[] = DT_INST_PROP(n, disk_names);)) \
 	static void epf_nvme_thread_##n(void *p1, void *p2, void *p3)                              \
 	{                                                                                          \
 		nvme_thread(p1, p2, p3);                                                           \
@@ -1793,8 +2277,11 @@ static int epf_nvme_init(const struct device *dev)
 		.func = PCIE_EPF_DT_INST_FUNC(n),                                                  \
 		.hdr = PCIE_EPF_DT_HEADER(DT_DRV_INST(n)),                                         \
 		EPF_NVME_MEM(n)                                                                    \
-		.disks = epf_nvme_disks_##n,                                                       \
-		.n_disks = DT_INST_PROP_LEN(n, disk_names),                                        \
+		.disks = COND_CODE_1(DT_INST_NODE_HAS_PROP(n, disk_names), (epf_nvme_disks_##n),   \
+				     (NULL)),                                                      \
+		.n_disks = EPF_NVME_N_DISKS(n),                                                    \
+		.n_ns = EPF_NVME_N_DISKS(n) + 2 * EPF_NVME_HAS_KV(n),                              \
+		EPF_NVME_KV_CFG(n)                                                                 \
 		.serial = DT_INST_PROP_OR(n, serial_number, NULL),                                 \
 		.model = DT_INST_PROP(n, model_number),                                            \
 		.io_queues = DT_INST_PROP(n, io_queues),                                           \
