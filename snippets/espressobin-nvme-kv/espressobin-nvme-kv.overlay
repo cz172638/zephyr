@@ -1,0 +1,34 @@
+/*
+ * ESPRESSObin NVMe drive with Key Value namespaces: NSID 1..4 the port
+ * multiplier disks, 5 KV (values as given), 6 KV (fp16 kept as int6).
+ *
+ * The store is GPT partition 2 ("data") of sata0, as "fwupdate gpt
+ * create" makes it; partition 1 stays the boot partition. Format the
+ * store once with "nvme_epf kv-format yes".
+ *
+ * Host (Linux): the KV namespaces are /dev/ng0n5 and /dev/ng0n6 (no block
+ * device), commands through nvme io-passthru (scripts/nvme/nvme-kv.pl).
+ */
+
+#include <mem.h>
+
+/ {
+	/*
+	 * Key index and value cache, after the BAR carveout of
+	 * espressobin-pcie-ep (0x10000000 + 32 MiB) and within 512 MiB, the
+	 * smallest ESPRESSObin.
+	 */
+	nvme_kv_mem: nvme-kv-mem@14000000 {
+		compatible = "mmio-sram";
+		reg = <0x14000000 DT_SIZE_M(128)>;
+	};
+};
+
+&nvme_epf0 {
+	/* sata0 holds the store: not a block namespace */
+	disk-names = "sata1", "sata2", "sata3", "sata4";
+	kv-disk = "sata0";
+	kv-partition = <2>;
+	kv-memory-region = <&nvme_kv_mem>;
+	model-number = "ESPRESSObin SATA NVMe KV";
+};
