@@ -354,13 +354,13 @@ static void start_iface(struct net_if *iface, void *user_data)
 		return;
 	}
 #if defined(CONFIG_NET_DSA)
-	enum ethernet_hw_caps caps = net_eth_get_hw_capabilities(iface);
+	enum dsa_port_type type = net_eth_get_dsa_port_type(iface);
 
-	if (caps & ETHERNET_DSA_CONDUIT_PORT) {
+	if (type == DSA_CONDUIT_PORT) {
 		stable_mac(iface);
 		return;
 	}
-	if ((caps & ETHERNET_DSA_USER_PORT) == 0) {
+	if (type != DSA_USER_PORT) {
 		return;
 	}
 #endif
