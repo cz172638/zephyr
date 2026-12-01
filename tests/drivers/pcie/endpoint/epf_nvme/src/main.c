@@ -17,18 +17,8 @@
 #include <zephyr/drivers/pcie/endpoint/pcie_epc.h>
 
 #include "fake_epc.h"
+#include "host.h"
 #include "pcie_epf_nvme.h"
-
-/* host memory layout */
-#define ASQ    (HOST_BASE + 0x0000)
-#define ACQ    (HOST_BASE + 0x1000)
-#define IOSQ1  (HOST_BASE + 0x2000)
-#define IOCQ1  (HOST_BASE + 0x3000)
-#define IDBUF  (HOST_BASE + 0x4000)
-#define PRPL   (HOST_BASE + 0x5000)
-#define PRPL2  (HOST_BASE + 0x6000)
-#define DATA   (HOST_BASE + 0x10000)
-#define DATA2  (HOST_BASE + 0x30000)
 
 #define ADMIN_DEPTH 8
 #define IO_DEPTH    4
@@ -49,12 +39,12 @@ static volatile uint32_t *bar(uint32_t off)
 	return (volatile uint32_t *)((uint8_t *)fake_bar0.virt + off);
 }
 
-static uint32_t rd(uint32_t off)
+uint32_t rd(uint32_t off)
 {
 	return *bar(off);
 }
 
-static void wr(uint32_t off, uint32_t v)
+void wr(uint32_t off, uint32_t v)
 {
 	*bar(off) = v;
 }
@@ -105,23 +95,28 @@ static int submit(struct hq *sq, struct hq *cq, struct nvme_sqe *e, uint32_t *dw
 	return -ETIMEDOUT;
 }
 
-static int admin(struct nvme_sqe *e, uint32_t *dw0)
+int admin(struct nvme_sqe *e, uint32_t *dw0)
 {
 	return submit(&asq, &acq, e, dw0);
 }
 
-static int io(struct nvme_sqe *e)
+int io(struct nvme_sqe *e)
 {
 	return submit(&sq1, &cq1, e, NULL);
 }
 
-static void ctrl_off(void)
+int io_dw0(struct nvme_sqe *e, uint32_t *dw0)
+{
+	return submit(&sq1, &cq1, e, dw0);
+}
+
+void ctrl_off(void)
 {
 	wr(NVME_REG_CC, 0);
 	zassert_true(wait_csts(NVME_CSTS_RDY, 0), "RDY stays set");
 }
 
-static void ctrl_on(void)
+void ctrl_on_css(uint32_t css)
 {
 	ctrl_off();
 	memset(fake_host_mem, 0, 0x10000);
@@ -132,12 +127,17 @@ static void ctrl_on(void)
 	wr(NVME_REG_ASQ + 4, (uint32_t)(ASQ >> 32));
 	wr(NVME_REG_ACQ, (uint32_t)ACQ);
 	wr(NVME_REG_ACQ + 4, (uint32_t)(ACQ >> 32));
-	wr(NVME_REG_CC, NVME_CC_EN | (NVME_SQES << 16) | (NVME_CQES << 20));
+	wr(NVME_REG_CC, NVME_CC_EN | (css << 4) | (NVME_SQES << 16) | (NVME_CQES << 20));
 	zassert_true(wait_csts(NVME_CSTS_RDY, NVME_CSTS_RDY), "no RDY: CC %08x CSTS %08x",
 		     rd(NVME_REG_CC), rd(NVME_REG_CSTS));
 }
 
-static struct nvme_sqe cmd(uint8_t opc, uint32_t nsid)
+static void ctrl_on(void)
+{
+	ctrl_on_css(NVME_CC_CSS_NVM);
+}
+
+struct nvme_sqe cmd(uint8_t opc, uint32_t nsid)
 {
 	struct nvme_sqe e = {0};
 
@@ -146,7 +146,7 @@ static struct nvme_sqe cmd(uint8_t opc, uint32_t nsid)
 	return e;
 }
 
-static void set_prp(struct nvme_sqe *e, uint64_t prp1, uint64_t prp2)
+void set_prp(struct nvme_sqe *e, uint64_t prp1, uint64_t prp2)
 {
 	e->dw[6] = (uint32_t)prp1;
 	e->dw[7] = (uint32_t)(prp1 >> 32);
@@ -154,7 +154,7 @@ static void set_prp(struct nvme_sqe *e, uint64_t prp1, uint64_t prp2)
 	e->dw[9] = (uint32_t)(prp2 >> 32);
 }
 
-static void io_queues_up(void)
+void io_queues_up(void)
 {
 	struct nvme_sqe e;
 	uint32_t dw0;
@@ -186,6 +186,7 @@ static void *setup(void)
 {
 	/* BAR0 is set while the function initialises */
 	zassert_not_null(fake_bar0.virt);
+	kv_disk_prepare();
 	return NULL;
 }
 
@@ -209,6 +210,7 @@ ZTEST(epf_nvme, test_header_and_registers)
 	zassert_equal(cap & 0xffff, 63, "MQES");
 	zassert_true(cap & NVME_CAP_CQR);
 	zassert_true(cap & NVME_CAP_CSS_NVM);
+	zassert_true(cap & NVME_CAP_CSS_IOCS, "KV namespaces: I/O command sets");
 	zassert_equal((cap >> 32) & 0xf, 0, "DSTRD");
 	zassert_equal(rd(NVME_REG_VS), NVME_VS(1, 4, 0));
 	zassert_equal(rd(NVME_REG_CSTS), NVME_CSTS_RDY);
@@ -230,14 +232,18 @@ ZTEST(epf_nvme, test_identify)
 	memcpy(sn, &p[NVME_IDC_SN], 20);
 	zassert_mem_equal(sn, "0123456789abcdef    ", 20, "SN '%s'", sn);
 	zassert_equal(p[NVME_IDC_MDTS], 3, "32 KiB / 4 KiB");
-	zassert_equal(sys_get_le32(&p[NVME_IDC_NN]), 3);
+	/* three disks, two KV namespaces */
+	zassert_equal(sys_get_le32(&p[NVME_IDC_NN]), 5);
 	zassert_equal(p[NVME_IDC_SQES], 0x66);
 	zassert_equal(p[NVME_IDC_CQES], 0x44);
 	zassert_equal(sys_get_le32(&p[NVME_IDC_VER]), NVME_VS(1, 4, 0));
 	zassert_true(strncmp((char *)&p[NVME_IDC_SUBNQN], "nqn.2014-08.org.zephyrproject:", 30) ==
 		     0);
 
-	/* active namespaces: 1 and 2, the third disk does not exist */
+	/*
+	 * active namespaces: 1 and 2, the third disk does not exist, the KV
+	 * ones are hidden with CC.CSS NVM
+	 */
 	e = cmd(NVME_ADM_IDENTIFY, 0);
 	set_prp(&e, IDBUF, 0);
 	e.dw[10] = NVME_CNS_NS_ACTIVE_LIST;
@@ -271,6 +277,12 @@ ZTEST(epf_nvme, test_identify)
 	zassert_equal(sys_get_le64(&p[NVME_IDN_NSZE]), 0);
 
 	e = cmd(NVME_ADM_IDENTIFY, 4);
+	set_prp(&e, IDBUF, 0);
+	e.dw[10] = NVME_CNS_NS;
+	zassert_equal(admin(&e, NULL), 0);
+	zassert_equal(sys_get_le64(&p[NVME_IDN_NSZE]), 0);
+
+	e = cmd(NVME_ADM_IDENTIFY, 6);
 	set_prp(&e, IDBUF, 0);
 	e.dw[10] = NVME_CNS_NS;
 	zassert_equal(admin(&e, NULL), NVME_SC_INVALID_NS | NVME_STATUS_DNR);

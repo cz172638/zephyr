@@ -18,6 +18,8 @@
 			class-code = <0xff0000>;
 			/* the third one does not exist: inactive namespace */
 			disk-names = "RAM0", "RAM1", "NONE";
+			/* namespaces 4 (values as given) and 5 (int6) */
+			kv-disk = "KVD";
 			io-queues = <3>;
 			max-queue-entries = <64>;
 			msix-interrupts = <8>;
@@ -36,5 +38,13 @@
 		disk-name = "RAM1";
 		sector-size = <4096>;
 		sector-count = <32>;
+	};
+
+	/* GPT written by the test, partition 2 at LBA 2048, 24 segments */
+	ramdisk2 {
+		compatible = "zephyr,ram-disk";
+		disk-name = "KVD";
+		sector-size = <512>;
+		sector-count = <8192>;
 	};
 };
