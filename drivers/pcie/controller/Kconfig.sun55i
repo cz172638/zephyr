@@ -10,7 +10,8 @@ config PCIE_SUN55I
 	  The A523/A527/T527 PCIe controller (DesignWare, root complex only):
 	  power domain, clocks and combo PHY bring-up, configuration requests
 	  through outbound iATU region 0, memory and I/O windows from "ranges",
-	  generic enumeration. No interrupts yet (polled devices only).
+	  generic enumeration, MSIs through the DWC's integrated MSI receiver,
+	  INTx messages counted, AER on the root port's error interrupt.
 
 config PCIE_SUN55I_INIT_PRIORITY
 	int "POST_KERNEL init priority"
@@ -27,3 +28,12 @@ config PCIE_SUN55I_POLL_MS
 	  The core resets the root port registers and the iATU when the link
 	  goes down. The monitor puts them back and enumerates again when the
 	  link is in L0. 0 disables it.
+
+config PCIE_SUN55I_MSI_VECTORS
+	int "MSI vectors"
+	default 32
+	range 32 256
+	depends on PCIE_SUN55I
+	help
+	  Vectors of the integrated MSI receiver handed out, in blocks of 32
+	  (one register block each): a multiple of 32.
