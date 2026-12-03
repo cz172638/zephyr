@@ -20,7 +20,15 @@
  * after the Allwinner BSP (pcie-sunxi-rc.c, sunxi-inno-combophy.c) and
  * Linux drivers/pmdomain/sunxi/sun55i-pck600.c.
  *
- * Not yet: INTx/MSI (the DWC MSI controller on "msi"), eDMA, ASPM.
+ * Interrupts: MSIs go to the DWC's integrated MSI receiver (iMSI-RX):
+ * memory writes to a target address in DRAM are taken out of the inbound
+ * stream and set a status bit per vector (data), 32 vectors per
+ * controller block, one GIC SPI ("msi"). The "sii" SPI carries the
+ * Allwinner side-band events: received Assert/Deassert_INTx messages
+ * (counted, no consumer API) and the root port's AER interrupt, which
+ * services the AER registers from a work item.
+ *
+ * Not yet: eDMA, ASPM.
  */
 
 #define DT_DRV_COMPAT allwinner_sun55i_a523_pcie
@@ -115,6 +123,15 @@ LOG_MODULE_REGISTER(pcie_sun55i, LOG_LEVEL_INF);
 #define DBI_MISC_CTRL1       0x8bcU
 #define  DBI_RO_WR_EN        BIT(0)
 
+/* integrated MSI receiver, port logic; blocks of 32 vectors */
+#define DBI_MSI_ADDR_LO      0x820U
+#define DBI_MSI_ADDR_HI      0x824U
+#define DBI_MSI_ENABLE(c)    (0x828U + (c) * 0xcU)
+#define DBI_MSI_MASK(c)      (0x82cU + (c) * 0xcU)
+#define DBI_MSI_STATUS(c)    (0x830U + (c) * 0xcU)
+#define MSI_VECTORS          CONFIG_PCIE_SUN55I_MSI_VECTORS
+#define MSI_CTRLS            (MSI_VECTORS / 32)
+
 /* unrolled iATU */
 #define ATU_BASE             0x300000U
 #define ATU_OB(r, off)       (ATU_BASE + (r) * 0x200U + (off))
@@ -141,7 +158,15 @@ LOG_MODULE_REGISTER(pcie_sun55i, LOG_LEVEL_INF);
 #define  LTSSM_ENABLE        BIT(0)
 #define  DEVICE_TYPE         GENMASK(7, 4)
 #define  DEVICE_TYPE_RC      BIT(6)
-#define APP_INT_ENABLE_CLR   (APP_BASE + 0xe04U)
+/* SII interrupts: mask registers 1 = enabled, status write 1 to clear */
+#define APP_SII_MASK0        (APP_BASE + 0xe00U)
+#define APP_SII_MASK1        (APP_BASE + 0xe04U)
+#define APP_SII_INT0         (APP_BASE + 0xe08U)
+#define  SII0_AER_RC_ERR     BIT(1)
+#define  SII0_INTX_ASSERT(n) BIT(5 + (n))
+#define  SII0_INTX_DEASSERT(n) BIT(9 + (n))
+#define  SII0_INTX           GENMASK(12, 5)
+/* SII_INT_1: the link up bits read as the current state */
 #define APP_LINK_STAT        (APP_BASE + 0xe0cU)
 #define  RDLH_LINK_UP        BIT(1)
 #define  SMLH_LINK_UP        BIT(0)
@@ -178,6 +203,13 @@ struct sun55i_rc_config {
 	uint8_t link_gen;
 	struct gpio_dt_spec perst;
 	struct gpio_dt_spec slot_power;
+	void (*irq_config)(const struct device *dev);
+};
+
+struct msi_slot {
+	void (*routine)(const void *parameter);
+	const void *parameter;
+	uint32_t count;
 };
 
 struct sun55i_rc_data {
@@ -205,10 +237,28 @@ struct sun55i_rc_data {
 	unsigned int link_downs;
 	unsigned int aer_events;
 	unsigned int core_resets;
+	/* interrupts */
+	uint64_t msi_target __aligned(64);
+	uint32_t msi_used[MSI_CTRLS];
+	struct msi_slot msi[MSI_VECTORS];
+	uint32_t msi_irqs;
+	uint32_t msi_spurious;
+	uint32_t sii_irqs;
+	uint32_t sii_last;
+	uint32_t intx[4];
+	uint8_t intx_level;
+#if defined(CONFIG_PCIE_AER)
+	struct k_work aer_work;
+	atomic_t aer_pending;
+	uint32_t aer_irqs;
+#endif
 };
 
 #define DEV_CFG(_dev)  ((const struct sun55i_rc_config *)(_dev)->config)
 #define DEV_DATA(_dev) ((struct sun55i_rc_data *)(_dev)->data)
+
+BUILD_ASSERT(MSI_VECTORS % 32 == 0 && MSI_VECTORS <= 256,
+	     "CONFIG_PCIE_SUN55I_MSI_VECTORS: a multiple of 32, at most 256");
 
 static inline mm_reg_t dbi(const struct device *dev)
 {
@@ -460,7 +510,19 @@ static bool sun55i_rc_region_translate(const struct device *dev, pcie_bdf_t bdf,
 	return true;
 }
 
+#if defined(CONFIG_PCIE_MSI)
+static uint8_t sun55i_rc_msi_device_setup(const struct device *dev, unsigned int priority,
+					  msi_vector_t *vectors, uint8_t n_vector);
+static bool sun55i_rc_msi_vector_connect(const struct device *dev, msi_vector_t *vector,
+					 void (*routine)(const void *parameter),
+					 const void *parameter, uint32_t flags);
+#endif
+
 static DEVICE_API(pcie_ctrl, sun55i_rc_api) = {
+#if defined(CONFIG_PCIE_MSI)
+	.msi_device_setup = sun55i_rc_msi_device_setup,
+	.msi_vector_connect = sun55i_rc_msi_vector_connect,
+#endif
 	.conf_read = sun55i_rc_conf_read,
 	.conf_write = sun55i_rc_conf_write,
 	.region_allocate = sun55i_rc_region_allocate,
@@ -591,6 +653,181 @@ static void ltssm_enable(const struct device *dev, bool on)
 	drmw(dev, APP_LTSSM_CTRL, LTSSM_ENABLE, on ? LTSSM_ENABLE : 0);
 }
 
+/* ------------------------------------------------------------------------ */
+/* Interrupts                                                               */
+
+/*
+ * The target is a doubleword of our own data: a write the receiver takes
+ * out of the stream never reaches it, one that slips through (receiver
+ * off) hits nothing else.
+ */
+static void msi_setup(const struct device *dev)
+{
+	struct sun55i_rc_data *data = dev->data;
+	uint64_t target = k_mem_phys_addr(&data->msi_target);
+
+	dwr(dev, DBI_MSI_ADDR_LO, (uint32_t)target);
+	dwr(dev, DBI_MSI_ADDR_HI, (uint32_t)(target >> 32));
+	for (unsigned int c = 0; c < MSI_CTRLS; c++) {
+		dwr(dev, DBI_MSI_ENABLE(c), data->msi_used[c]);
+		dwr(dev, DBI_MSI_MASK(c), ~data->msi_used[c]);
+		dwr(dev, DBI_MSI_STATUS(c), UINT32_MAX);
+	}
+}
+
+static void msi_isr(const struct device *dev)
+{
+	struct sun55i_rc_data *data = dev->data;
+
+	data->msi_irqs++;
+	for (unsigned int c = 0; c < MSI_CTRLS; c++) {
+		uint32_t st = drd(dev, DBI_MSI_STATUS(c)) & data->msi_used[c];
+
+		/* clear before the handlers: a new MSI meanwhile sets it again */
+		if (st != 0U) {
+			dwr(dev, DBI_MSI_STATUS(c), st);
+		}
+		while (st != 0U) {
+			unsigned int v = c * 32U + (unsigned int)(find_lsb_set(st) - 1);
+			struct msi_slot *m = &data->msi[v];
+
+			st &= st - 1U;
+			m->count++;
+			if (m->routine != NULL) {
+				m->routine(m->parameter);
+			} else {
+				data->msi_spurious++;
+			}
+		}
+	}
+}
+
+static void sii_isr(const struct device *dev)
+{
+	struct sun55i_rc_data *data = dev->data;
+	uint32_t st = drd(dev, APP_SII_INT0) & drd(dev, APP_SII_MASK0);
+
+	dwr(dev, APP_SII_INT0, st);
+	data->sii_irqs++;
+	data->sii_last = st;
+	for (unsigned int i = 0; i < 4U; i++) {
+		if ((st & SII0_INTX_ASSERT(i)) != 0U) {
+			data->intx[i]++;
+			data->intx_level |= BIT(i);
+		}
+		if ((st & SII0_INTX_DEASSERT(i)) != 0U) {
+			data->intx_level &= ~BIT(i);
+		}
+	}
+#if defined(CONFIG_PCIE_AER)
+	/* the AER registers take configuration requests: from a thread */
+	if ((st & SII0_AER_RC_ERR) != 0U) {
+		data->aer_irqs++;
+		k_work_submit(&data->aer_work);
+	}
+#endif
+}
+
+#if defined(CONFIG_PCIE_AER)
+static void aer_service(const struct device *dev)
+{
+	struct sun55i_rc_data *data = dev->data;
+	int n = pcie_aer_root_service(dev, PCIE_BDF(0, 0, 0), pcie_aer_report_log);
+
+	if (n > 0) {
+		data->aer_events += n;
+	}
+}
+
+static void aer_work_fn(struct k_work *work)
+{
+	struct sun55i_rc_data *data = CONTAINER_OF(work, struct sun55i_rc_data, aer_work);
+	const struct device *dev = data->dev;
+
+	/* a shell operation holds the lock: the next monitor poll does it */
+	if (k_mutex_lock(&data->op_lock, K_NO_WAIT) != 0) {
+		atomic_set(&data->aer_pending, 1);
+		return;
+	}
+	if (data->link && link_up(dev)) {
+		aer_service(dev);
+	}
+	k_mutex_unlock(&data->op_lock);
+}
+#endif
+
+#if defined(CONFIG_PCIE_MSI)
+/*
+ * A naturally aligned block: multiple message MSI puts the vector number
+ * in the low bits of the data.
+ */
+static uint8_t sun55i_rc_msi_device_setup(const struct device *dev, unsigned int priority,
+					  msi_vector_t *vectors, uint8_t n_vector)
+{
+	struct sun55i_rc_data *data = dev->data;
+	uint64_t target = k_mem_phys_addr(&data->msi_target);
+	unsigned int block = 1;
+	k_spinlock_key_t key;
+	int base = -1;
+
+	if (!data->active || n_vector == 0U) {
+		return 0;
+	}
+	while (block < n_vector) {
+		block <<= 1;
+	}
+	if (block > 32U) {
+		return 0;
+	}
+	key = k_spin_lock(&data->lock);
+	for (unsigned int v = 0; v < MSI_VECTORS && base < 0; v += block) {
+		uint32_t bits = (block == 32U ? UINT32_MAX : BIT_MASK(block)) << (v % 32U);
+
+		if ((data->msi_used[v / 32U] & bits) == 0U) {
+			data->msi_used[v / 32U] |= bits;
+			base = (int)v;
+		}
+	}
+	if (base >= 0) {
+		unsigned int c = (unsigned int)base / 32U;
+
+		dwr(dev, DBI_MSI_ENABLE(c), data->msi_used[c]);
+		dwr(dev, DBI_MSI_MASK(c), ~data->msi_used[c]);
+	}
+	k_spin_unlock(&data->lock, key);
+	if (base < 0) {
+		return 0;
+	}
+	for (uint8_t i = 0; i < n_vector; i++) {
+		vectors[i].arch.irq = (unsigned int)base + i;
+		vectors[i].arch.address = target;
+		vectors[i].arch.eventid = (unsigned int)base + i;
+		vectors[i].arch.priority = priority;
+	}
+	return n_vector;
+}
+
+static bool sun55i_rc_msi_vector_connect(const struct device *dev, msi_vector_t *vector,
+					 void (*routine)(const void *parameter),
+					 const void *parameter, uint32_t flags)
+{
+	struct sun55i_rc_data *data = dev->data;
+	unsigned int v = vector->arch.eventid;
+	k_spinlock_key_t key;
+
+	ARG_UNUSED(flags);
+
+	if (v >= MSI_VECTORS || (data->msi_used[v / 32U] & BIT(v % 32U)) == 0U) {
+		return false;
+	}
+	key = k_spin_lock(&data->lock);
+	data->msi[v].parameter = parameter;
+	data->msi[v].routine = routine;
+	k_spin_unlock(&data->lock, key);
+	return true;
+}
+#endif
+
 static void setup_rc(const struct device *dev)
 {
 	const struct sun55i_rc_config *cfg = dev->config;
@@ -622,8 +859,18 @@ static void setup_rc(const struct device *dev)
 
 	dwr(dev, DBI_MISC_CTRL1, drd(dev, DBI_MISC_CTRL1) & ~DBI_RO_WR_EN);
 
-	/* events are not used yet */
-	dwr(dev, APP_INT_ENABLE_CLR, 0xffffffffU);
+	/*
+	 * Side-band events: INTx messages and the AER interrupt. Not the link
+	 * up bits of SII_INT_1, they stay set as long as the link is up (the
+	 * BSP masks them in its first interrupt); they read the same masked.
+	 */
+	dwr(dev, APP_SII_MASK1, 0);
+	dwr(dev, APP_SII_INT0, UINT32_MAX);
+	dwr(dev, APP_SII_MASK0, SII0_INTX | (IS_ENABLED(CONFIG_PCIE_AER) ? SII0_AER_RC_ERR : 0U));
+	data->intx_level = 0;
+
+	/* MSI receiver: lost with the other port logic registers on a core reset */
+	msi_setup(dev);
 
 	/* outbound: configuration, memory, I/O */
 	atu_ob(dev, ATU_REGION_CFG, ATU_TYPE_CFG0, cfg->cfg_phys, 0, ATU_CFG_SIZE);
@@ -763,7 +1010,7 @@ static void sun55i_rc_scan(const struct device *dev)
 				 (IS_ENABLED(CONFIG_PCIE_AER_ECRC) ? PCIE_AER_ECRC : 0);
 		int n = pcie_aer_setup(dev, PCIE_BDF(0, 0, 0), flags);
 
-		LOG_INF("%s: AER on %d function(s), polled", dev->name, n);
+		LOG_INF("%s: AER on %d function(s)", dev->name, n);
 	}
 #endif
 }
@@ -813,17 +1060,9 @@ static void mon_handler(struct k_work *work)
 		sun55i_rc_scan(dev);
 	}
 #if defined(CONFIG_PCIE_AER)
-	/*
-	 * No error interrupt: the root port's received messages and its own
-	 * errors are taken every poll, so the counters say how many polls saw
-	 * errors, not how many errors there were
-	 */
-	if (data->link && up) {
-		int n = pcie_aer_root_service(dev, PCIE_BDF(0, 0, 0), pcie_aer_report_log);
-
-		if (n > 0) {
-			data->aer_events += n;
-		}
+	/* an AER interrupt whose work found the lock taken */
+	if (atomic_cas(&data->aer_pending, 1, 0) && data->link && up) {
+		aer_service(dev);
 	}
 #endif
 	k_mutex_unlock(&data->op_lock);
@@ -869,16 +1108,20 @@ static int sun55i_rc_init(const struct device *dev)
 		(void)gpio_pin_configure_dt(&cfg->slot_power, GPIO_OUTPUT_ACTIVE);
 	}
 
+	data->dev = dev;
+	k_mutex_init(&data->op_lock);
+#if defined(CONFIG_PCIE_AER)
+	k_work_init(&data->aer_work, aer_work_fn);
+#endif
 	ret = hw_setup(dev);
 	if (ret != 0) {
 		return ret;
 	}
 	data->active = true;
+	cfg->irq_config(dev);
 	if (link_start(dev)) {
 		sun55i_rc_scan(dev);
 	}
-	data->dev = dev;
-	k_mutex_init(&data->op_lock);
 	k_work_init_delayable(&data->mon_work, mon_handler);
 	if (CONFIG_PCIE_SUN55I_POLL_MS > 0) {
 		k_work_schedule(&data->mon_work, K_MSEC(CONFIG_PCIE_SUN55I_POLL_MS));
@@ -924,6 +1167,28 @@ static void sh_info(const struct device *dev, const struct shell *sh)
 		    (unsigned int)PCIE_BUS_SUBORDINATE_NUMBER(bus), data->scans);
 	shell_print(sh, "events     link downs %u, core resets %u, AER %u", data->link_downs,
 		    data->core_resets, data->aer_events);
+	shell_print(sh, "msi        target 0x%llx, %u interrupts, %u spurious",
+		    (unsigned long long)k_mem_phys_addr(&data->msi_target), data->msi_irqs,
+		    data->msi_spurious);
+	for (unsigned int c = 0; c < MSI_CTRLS; c++) {
+		if (data->msi_used[c] != 0U) {
+			shell_print(sh, "  block %u used %08x enable %08x mask %08x status %08x", c,
+				    data->msi_used[c], drd(dev, DBI_MSI_ENABLE(c)),
+				    drd(dev, DBI_MSI_MASK(c)), drd(dev, DBI_MSI_STATUS(c)));
+		}
+	}
+	for (unsigned int v = 0; v < MSI_VECTORS; v++) {
+		const struct msi_slot *m = &data->msi[v];
+
+		if ((data->msi_used[v / 32U] & BIT(v % 32U)) != 0U || m->count != 0U) {
+			shell_print(sh, "  vector %3u: %u%s", v, m->count,
+				    m->routine != NULL ? "" : " (no handler)");
+		}
+	}
+	shell_print(sh, "sii        %u interrupts (last %08x), mask %08x/%08x, INTx a %u b %u c %u "
+		    "d %u, asserted %x", data->sii_irqs, data->sii_last, drd(dev, APP_SII_MASK0),
+		    drd(dev, APP_SII_MASK1), data->intx[0], data->intx[1], data->intx[2],
+		    data->intx[3], data->intx_level);
 	shell_print(sh, "lnkcap     %08x  lnkctl/sta %08x  lnkctl2 %08x",
 		    drd(dev, data->exp_cap + EXP_LNKCAP), drd(dev, data->exp_cap + EXP_LNKCTL),
 		    drd(dev, data->exp_cap + EXP_LNKCTL2));
@@ -1053,6 +1318,18 @@ static const struct pcie_shell_ctrl rc_shell = {
 #endif /* CONFIG_PCIE_CTRL_SHELL */
 
 #define SUN55I_RC_DEFINE(n)                                                                        \
+	static void sun55i_rc_irq_config_##n(const struct device *dev)                             \
+	{                                                                                          \
+		ARG_UNUSED(dev);                                                                   \
+		IRQ_CONNECT(DT_INST_IRQ_BY_NAME(n, msi, irq),                                      \
+			    DT_INST_IRQ_BY_NAME(n, msi, priority), msi_isr,                        \
+			    DEVICE_DT_INST_GET(n), DT_INST_IRQ_BY_NAME(n, msi, flags));            \
+		IRQ_CONNECT(DT_INST_IRQ_BY_NAME(n, sii, irq),                                      \
+			    DT_INST_IRQ_BY_NAME(n, sii, priority), sii_isr,                        \
+			    DEVICE_DT_INST_GET(n), DT_INST_IRQ_BY_NAME(n, sii, flags));            \
+		irq_enable(DT_INST_IRQ_BY_NAME(n, msi, irq));                                      \
+		irq_enable(DT_INST_IRQ_BY_NAME(n, sii, irq));                                      \
+	}                                                                                          \
 	static const struct pcie_ctrl_config sun55i_rc_ctrl_cfg_##n = {                            \
 		.cfg_addr = DT_INST_REG_ADDR_BY_NAME(n, config),                                   \
 		.cfg_size = DT_INST_REG_SIZE_BY_NAME(n, config),                                   \
@@ -1068,6 +1345,7 @@ static const struct pcie_shell_ctrl rc_shell = {
 		.link_gen = DT_INST_PROP(n, max_link_speed),                                       \
 		.perst = GPIO_DT_SPEC_INST_GET_OR(n, perst_gpios, {0}),                            \
 		.slot_power = GPIO_DT_SPEC_INST_GET_OR(n, slot_power_gpios, {0}),                  \
+		.irq_config = sun55i_rc_irq_config_##n,                                            \
 	};                                                                                         \
 	static struct sun55i_rc_data sun55i_rc_data_##n;                                           \
 	DEVICE_DT_INST_DEFINE(n, sun55i_rc_init, NULL, &sun55i_rc_data_##n, &sun55i_rc_cfg_##n,    \

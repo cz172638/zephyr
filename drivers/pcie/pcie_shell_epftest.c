@@ -10,6 +10,10 @@
  * address (no inbound translation in the root complex). Memory space and
  * bus mastering are turned on in the endpoint first. Status is polled,
  * the endpoint's INTx is not used.
+ *
+ * "irq" (with CONFIG_PCIE_MSI_MULTI_VECTOR) has the endpoint raise MSI
+ * vector 1 and waits for the root complex to deliver it: the device gets
+ * one vector from the controller the first time, the handler counts.
  */
 
 #include <errno.h>
@@ -18,6 +22,7 @@
 #include <string.h>
 
 #include <zephyr/cache.h>
+#include <zephyr/drivers/pcie/msi.h>
 #include <zephyr/drivers/pcie/pcie.h>
 #include <zephyr/kernel.h>
 #include <zephyr/kernel/mm.h>
@@ -42,6 +47,7 @@
 #define REG_FLAGS      0x2cU
 #define REG_CAPS       0x30U
 
+#define CMD_RAISE_MSI BIT(1)
 #define CMD_READ  BIT(3)
 #define CMD_WRITE BIT(4)
 #define CMD_COPY  BIT(5)
@@ -52,10 +58,12 @@
 #define STS_WRITE_FAIL       BIT(3)
 #define STS_COPY_SUCCESS     BIT(4)
 #define STS_COPY_FAIL        BIT(5)
+#define STS_IRQ_RAISED       BIT(6)
 #define STS_SRC_ADDR_INVALID BIT(7)
 #define STS_DST_ADDR_INVALID BIT(8)
 
 #define IRQ_TYPE_INTX 0U
+#define IRQ_TYPE_MSI  1U
 #define TIMEOUT_MS    2000
 
 #define BUF_SIZE CONFIG_PCIE_CTRL_SHELL_EPFTEST_SIZE
@@ -92,6 +100,61 @@ static void fill(uint8_t *p, size_t n)
 	sys_cache_data_flush_range(p, n);
 }
 
+#if defined(CONFIG_PCIE_MSI_MULTI_VECTOR)
+static struct {
+	pcie_bdf_t bdf;
+	msi_vector_t vector;
+	bool set;
+} epf_msi;
+static atomic_t epf_msi_hits;
+
+static void epf_msi_handler(const void *parameter)
+{
+	ARG_UNUSED(parameter);
+	atomic_inc(&epf_msi_hits);
+}
+
+/* MSI vector 1 of the endpoint raised and delivered */
+static int epf_irq(const struct shell *sh, pcie_bdf_t bdf, mm_reg_t regs)
+{
+	atomic_val_t before;
+	uint32_t sts = 0;
+	int64_t t0;
+
+	if (!epf_msi.set || epf_msi.bdf != bdf) {
+		if (pcie_msi_vectors_allocate(bdf, 0, &epf_msi.vector, 1) != 1U ||
+		    !pcie_msi_vector_connect(bdf, &epf_msi.vector, epf_msi_handler, NULL, 0) ||
+		    !pcie_msi_enable(bdf, &epf_msi.vector, 1, 0)) {
+			shell_error(sh, "no MSI vector for the endpoint (no MSI capability?)");
+			return -ENODEV;
+		}
+		epf_msi.bdf = bdf;
+		epf_msi.set = true;
+	}
+	before = atomic_get(&epf_msi_hits);
+	sys_write32(0, regs + REG_STATUS);
+	sys_write32(IRQ_TYPE_MSI, regs + REG_IRQ_TYPE);
+	sys_write32(1, regs + REG_IRQ_NUMBER);
+	t0 = k_uptime_get();
+	sys_write32(CMD_RAISE_MSI, regs + REG_COMMAND);
+	while (atomic_get(&epf_msi_hits) == before && k_uptime_get() - t0 < TIMEOUT_MS) {
+		k_msleep(1);
+	}
+	sts = sys_read32(regs + REG_STATUS);
+	if (atomic_get(&epf_msi_hits) == before) {
+		shell_error(sh, "irq: no MSI after %d ms (status %08x%s), address 0x%llx data %u",
+			    TIMEOUT_MS, sts, (sts & STS_IRQ_RAISED) != 0U ? ", raised" : "",
+			    (unsigned long long)epf_msi.vector.arch.address,
+			    epf_msi.vector.arch.eventid);
+		return -EIO;
+	}
+	shell_print(sh, "irq: MSI delivered in %lld ms (address 0x%llx data %u, %ld so far)",
+		    k_uptime_get() - t0, (unsigned long long)epf_msi.vector.arch.address,
+		    epf_msi.vector.arch.eventid, (long)atomic_get(&epf_msi_hits));
+	return 0;
+}
+#endif
+
 int pcie_shell_cmd_epftest(const struct shell *sh, size_t argc, char **argv)
 {
 	const struct pcie_shell_ctrl *c = pcie_shell_active(sh);
@@ -121,8 +184,12 @@ int pcie_shell_cmd_epftest(const struct shell *sh, size_t argc, char **argv)
 	} else if (strcmp(argv[2], "copy") == 0) {
 		cmd = CMD_COPY;
 		ok = STS_COPY_SUCCESS;
+	} else if (IS_ENABLED(CONFIG_PCIE_MSI_MULTI_VECTOR) && strcmp(argv[2], "irq") == 0) {
+		cmd = CMD_RAISE_MSI;
+		ok = STS_IRQ_RAISED;
 	} else {
-		shell_error(sh, "read, write or copy");
+		shell_error(sh, "read, write, copy%s",
+			    IS_ENABLED(CONFIG_PCIE_MSI_MULTI_VECTOR) ? " or irq" : "");
 		return -EINVAL;
 	}
 	if (argc > 3) {
@@ -158,6 +225,13 @@ int pcie_shell_cmd_epftest(const struct shell *sh, size_t argc, char **argv)
 		return -ENODEV;
 	}
 	device_map(&regs, bar.phys_addr, 0x1000, K_MEM_CACHE_NONE);
+
+#if defined(CONFIG_PCIE_MSI_MULTI_VECTOR)
+	if (cmd == CMD_RAISE_MSI) {
+		ret = epf_irq(sh, bdf, regs);
+		goto out;
+	}
+#endif
 
 	/* both buffers random, the destination gets overwritten */
 	fill(src_buf, size);

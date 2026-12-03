@@ -153,6 +153,8 @@ config PCIE_CTRL_SHELL_EPFTEST
 	  endpoint test function (Linux pci-epf-test register block) reads,
 	  writes or copies a buffer in this host's memory, the host checks
 	  the CRC or the data, as Linux pcitest does. Status is polled.
+	  With PCIE_MSI_MULTI_VECTOR, "irq" has the endpoint raise MSI
+	  vector 1 and waits for it.
 
 config PCIE_CTRL_SHELL_EPFTEST_SIZE
 	int "pcie epftest buffer size"
